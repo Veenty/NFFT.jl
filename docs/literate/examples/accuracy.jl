@@ -54,9 +54,10 @@ fig
 
 [(reltol=t, W=NFFT.parameters(q).W, σ=NFFT.parameters(q).σ) for (t, q) in zip(tols, plans)]
 
-# In double precision the most accurate parameters reach about ``7 \cdot 10^{-14}`` per dimension (the
-# window is evaluated as a piecewise polynomial), so ``10^{-13}`` is out of reach from two dimensions
-# on; rounding adds more for large ``N`` (node positions are accurate to ``\approx \varepsilon \max N``).
+# In double precision the most accurate parameters reach about ``1.5 \cdot 10^{-14}`` in one dimension,
+# ``2.2 \cdot 10^{-14}`` in two and ``3.1 \cdot 10^{-14}`` in three, for any ``N``: the positions of the
+# nodes on the oversampled grid are computed without rounding the product ``x \tilde N``, and plans with
+# such accurate windows compute their correction factors in `BigFloat` (≈ 3 ms more planning time).
 # In single precision the floor is about
 # ``3 \cdot 10^{-6}``. A `reltol` below what any parameters reach throws an `ArgumentError` instead of
 # returning a less accurate plan, unless `W` and `σ` are both given. Without `reltol` a plan uses
@@ -73,20 +74,24 @@ fig
 
 # ## Window families
 #
-# Two families have parameter tables:
+# Three families have parameter tables:
 #
 # - [`KaiserBessel`](@ref): the continuous Kaiser–Bessel window,
 # - [`ExpSemicircle`](@ref): the "exponential of semicircle" window
-#   ``\exp(\beta((1-(2z/W)^2)^{e_0} - 1))``.
+#   ``\exp(\beta((1-(2z/W)^2)^{e_0} - 1))``,
+# - [`ProlateSpheroidal`](@ref): the prolate spheroidal wave function ``\psi_0^c(2z/W)`` minus its
+#   edge value, with ``c = \pi W (1 - 1/(2\sigma)) - 0.15`` (no per-entry optimisation; its table
+#   holds the error estimates only).
 #
-# The default `window = :auto` lets both compete. How the error falls with the width, at ``\sigma = 2`` and ``\sigma = 1.25``:
+# The default `window = :auto` lets them compete. How the error falls with the width, at ``\sigma = 2`` and ``\sigma = 1.25``:
 
 Ws = 4:14
 fig = Figure(size=(640, 380))
 ax = Axis(fig[1, 1]; yscale=log10, xlabel="window width W", ylabel="relative error",
           xticks=Ws, yticks=LogTicks(-14:2:-2))
 for (σ, style) in ((2.0, :solid), (1.25, :dash)), (win, name) in ((KaiserBessel(), "Kaiser–Bessel"),
-                                                                   (ExpSemicircle(), "ES"))
+                                                                   (ExpSemicircle(), "ES"),
+                                                                   (ProlateSpheroidal(), "prolate"))
   errs = [relerr(plan_nfft(k, N; window=win, W, σ)) for W in Ws]
   scatterlines!(ax, Ws, errs; linestyle=style, label="$name, σ = $σ")
 end

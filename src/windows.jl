@@ -7,8 +7,8 @@ outside. The resampling evaluates a piecewise polynomial fitted to φ, so the co
 does not matter.
 
 Families with a parameter table (used by the automatic parameter choice): [`KaiserBessel`](@ref),
-[`ExpSemicircle`](@ref). Any other window can be used with explicit `W` and `σ` through
-[`CustomWindow`](@ref).
+[`ExpSemicircle`](@ref), [`ProlateSpheroidal`](@ref). Any other window can be used with explicit `W`
+and `σ` through [`CustomWindow`](@ref).
 """
 abstract type AbstractWindow end
 

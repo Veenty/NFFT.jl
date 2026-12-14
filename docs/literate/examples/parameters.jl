@@ -15,8 +15,8 @@ relerr(p) = norm(p * f - exact) / norm(exact)
 
 # ## Restrict the window family
 #
-# `window = KaiserBessel()` or `ExpSemicircle()` restricts the search to one family; the default
-# `:auto` lets both compete:
+# `window = KaiserBessel()`, `ExpSemicircle()` or `ProlateSpheroidal()` restricts the search to one
+# family; the default `:auto` lets all three compete:
 
 pkb = plan_nfft(k, N; window=KaiserBessel(), reltol=1e-8)
 pes = plan_nfft(k, N; window=ExpSemicircle(), reltol=1e-8)

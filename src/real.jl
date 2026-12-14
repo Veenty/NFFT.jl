@@ -149,7 +149,7 @@ function RealCore{S}(k::AbstractMatrix, N::NTuple{D,Int}, Ñv::NTuple{D,Int}, W,
   gp = zeros(T, (Ñ .+ 1) .+ W)
   F = zeros(T, size(stored(gp, h, Ñ, Val(S))))
   passes = r2r_passes(T, F, Ñ, N, fft, nthreads)
-  RealCore{S,D,typeof(K),T,eltype(k),eltype(passes),typeof(fft)}(N, Ñ, W, B, K, cfwd, cadj, Binned(k, Ñv, B, nthreads), gp, F,
+  RealCore{S,D,typeof(K),T,eltype(k),eltype(passes),typeof(fft)}(N, Ñ, W, B, K, cfwd, cadj, Binned(k, Ñv, B, nthreads, T), gp, F,
     passes, TileLocks(size(gp), B), task_buffers(T, ntuple(_ -> B + W + 1, D), nthreads), fft, nthreads)
 end
 
@@ -355,7 +355,7 @@ function make_core(P::Type{<:RealPlan}, k, Nd, kernel::KernelEntry, ::Type{T}, f
                    storage, L1, L3) where {T}
   S = kind(P)
   Ñv = grid_size(kernel.σ, virtual_size(S, Nd), kernel.W)
-  φ = window_function(kernel)
+  φ = window_function(kernel, T)
   storage <: Array || return device_real_core(Val(S), storage, k, Nd, Ñv, kernel.W, φ, T, nthreads, L1, L3, fft)
   RealCore{S}(k, Nd, Ñv, kernel.W, φ, T, fft, tilesize, nthreads)
 end

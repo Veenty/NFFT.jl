@@ -1,7 +1,7 @@
 # GPU tests. Included by test/gpu/<backend>.jl, which loads the GPU package and defines
 # `arrayTypes` (GPU array types) and `floatTypes` (precisions the device supports).
 
-using NFFT, NFFTTools, Test, Random, LinearAlgebra
+using NFFT, NFFTTools, Test, Random, LinearAlgebra, MultiFloats
 using NFFT: NDFTPlan
 
 isdefined(@__MODULE__, :relerr) || include("contract.jl")   # relerr, allowed (once per session)
@@ -122,6 +122,68 @@ isdefined(@__MODULE__, :fftBackends) || (fftBackends = [AbstractFFTsBackend(), F
     pb = plan_nnfft(k, y, (2, 200, 3); dims=2, reltol, storage=arrayType, fft)
     F = randn(Complex{T}, 2, 200, 3)
     @test relerr(Array(pb * arrayType(F))[2, :, 3], pcpu * F[2, :, 3]) < 100 * eps(T) * pcpu.outer.amp
+  end
+
+  # The adjoint by owned tiles serves element types without atomic additions (Float32x2 of
+  # MultiFloats, Double64); forced here for the device's float types, also with W above the tile
+  # edge (3D: 8). Backends that run kernels as CPU loops (JLArrays) have no tiles.
+  ext = Base.get_extension(NFFT, :NFFTGPUExt)
+  if ext.use_tiles(ext.KA.get_backend(arrayType(Float32[])))
+    @testset "owned tiles $T, N = $N, W = $W" for T in floatTypes,
+        (N, W) in [((256,), nothing), ((32, 32), nothing), ((12, 12, 12), nothing), ((12, 10, 8), 12)]
+      Random.seed!(5)
+      D = length(N)
+      J = 700
+      k = rand(T, D, J) .- T(1 // 2)
+      reltol = T == Float32 ? 1e-5 : 1e-9
+      opts = W === nothing ? (; reltol) : (; W, σ=2.0, window=NFFT.KaiserBessel())
+      ext.FORCE_GATHER[] = true
+      p, pr = try
+        plan_nfft(k, N; opts..., storage=arrayType, fft), plan_rnfft(k, N; opts..., storage=arrayType, fft)
+      finally
+        ext.FORCE_GATHER[] = false
+      end
+      @test p.core.nodes.tiles isa ext.GatherTiles && pr.core.nodes.tiles isa ext.GatherTiles
+      pcpu = plan_nfft(k, N; same_kernel(p)...)
+      fHat = randn(Complex{T}, J)
+      x = Array(adjoint(p) * arrayType(fHat))
+      @test relerr(x, adjoint(pcpu) * fHat) < 100 * eps(T)
+      @test Array(adjoint(p) * arrayType(fHat)) == x          # no atomics: deterministic
+      prc = plan_rnfft(k, N; same_kernel(pr)...)
+      y = randn(T, J)
+      @test relerr(Array(adjoint(pr) * arrayType(y)), adjoint(prc) * y) < 100 * eps(T)
+    end
+  end
+
+  # Double-word element types (MultiFloats' Float32x2) in 2D and 3D: interpolation and adjoint on the
+  # limbs (NFFTGPUDoubleWord.jl), complex and real plans; clustered nodes give bins that split into
+  # subproblems through scratch. Against the Float64 CPU plan with the same kernel. FFTL's FFTs (the
+  # vendor FFTs take Float32 and Float64 only).
+  if ext.use_tiles(ext.KA.get_backend(arrayType(Float32[]))) && fft isa FFTLBackend
+    @testset "double word, N = $N, $kind" for (N, J) in [((24, 20), 3000), ((10, 12, 8), 3000)],
+        kind in (:uniform, :clustered)
+      Random.seed!(6)
+      D = length(N)
+      k = kind == :uniform ? rand(D, J) .- 0.5 : mod.(0.02 .* randn(D, J) .+ 0.5, 1) .- 0.5
+      T = Float32x2
+      f64 = x -> sum(Float64, NFFT.dw_limbs(x))
+      c64 = z -> complex(f64(real(z)), f64(imag(z)))
+      p = plan_nfft(T.(k), N; reltol=1e-10, storage=arrayType, fft)
+      @test p.core.nodes.tiles isa ext.DWBins
+      kind == :clustered && @test length(p.core.nodes.tiles.xnode) > 1      # extra subproblems
+      pcpu = plan_nfft(k, N; same_kernel(p)...)
+      f = randn(ComplexF64, N); v = randn(ComplexF64, J)
+      @test relerr(c64.(Array(p * arrayType(Complex{T}.(f)))), pcpu * f) < 1e-12
+      x = Array(adjoint(p) * arrayType(Complex{T}.(v)))
+      @test relerr(c64.(x), adjoint(pcpu) * v) < 1e-12
+      @test Array(adjoint(p) * arrayType(Complex{T}.(v))) == x               # no atomics: deterministic
+      pr = plan_rnfft(T.(k), N; reltol=1e-10, storage=arrayType, fft)
+      prc = plan_rnfft(k, N; same_kernel(pr)...)
+      y = randn(J)
+      h = adjoint(prc) * y
+      @test relerr(c64.(Array(adjoint(pr) * arrayType(T.(y)))), h) < 1e-12
+      @test relerr(c64.(Array(pr * arrayType(Complex{T}.(h)))), prc * h) < 1e-12
+    end
   end
 
   @testset "sdc" begin

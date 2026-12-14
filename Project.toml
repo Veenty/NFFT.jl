@@ -17,12 +17,14 @@ FFTA = "b86e33f2-c0db-4aa1-a6e0-ab43e668529e"
 FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
 GPUArrays = "0c68f7d7-f131-5f86-a1c3-88cf8149b2d7"
 KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
+MultiFloats = "bdf0d083-296b-4888-a5b6-7498122e68a5"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 
 [extensions]
 NFFTFFTAExt = ["FFTA", "AbstractFFTs"]
 NFFTFFTWExt = "FFTW"
 NFFTGPUExt = ["GPUArrays", "KernelAbstractions", "AbstractFFTs"]
+NFFTMultiFloatsExt = "MultiFloats"
 NFFTSparseArraysExt = "SparseArrays"
 
 [compat]
@@ -38,6 +40,7 @@ GPUArrays = "11, 12"
 JLArrays = "0.5"
 KernelAbstractions = "0.10"
 LinearAlgebra = "1"
+MultiFloats = "3"
 NFFTTools = "0.4"
 PrecompileTools = "1"
 Quadmath = "1"
@@ -57,6 +60,7 @@ Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 FFTA = "b86e33f2-c0db-4aa1-a6e0-ab43e668529e"
 FFTW = "7a1cc6ca-52ef-59f5-83cd-3a7055c09341"
 JLArrays = "27aeb0d3-9eb9-45fb-866b-73c2ecf80fcb"
+MultiFloats = "bdf0d083-296b-4888-a5b6-7498122e68a5"
 NFFTTools = "7424e34d-94f7-41d6-98a0-85abaf1b6c91"
 Quadmath = "be4d8f0f-7fa4-5f49-b795-2f01399ab2dd"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
@@ -65,7 +69,7 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 Zygote = "e88e6eb3-aa80-5325-afca-941959d7151f"
 
 [targets]
-test = ["AbstractFFTs", "Aqua", "DoubleFloats", "Enzyme", "FFTA", "FFTW", "JLArrays", "NFFTTools", "Quadmath", "Random", "SparseArrays", "Test", "Zygote"]
+test = ["AbstractFFTs", "Aqua", "DoubleFloats", "Enzyme", "FFTA", "FFTW", "JLArrays", "MultiFloats", "NFFTTools", "Quadmath", "Random", "SparseArrays", "Test", "Zygote"]
 
 [sources]
 AbstractNFFTs = {path = "lib/AbstractNFFTs"}

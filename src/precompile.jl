@@ -1,5 +1,5 @@
 # Workload for the package image: NFFT plans and transforms in 1D–3D, single and double precision, for
-# every window width (4–16) and both windows, and the other transforms and a batch in 2D, so that
+# every window width (4–16) and the three windows, and the other transforms and a batch in 2D, so that
 # the first plan and transform of a session do not compile the setup and the loops. The kernels
 # are specialised on the width and the window, so a width left out compiles at the first plan
 # that chooses it (≈ 0.4 s); covering all of them costs ≈ 24 MB of image and 15 s of precompilation.
@@ -22,7 +22,7 @@ golden_nodes(T, D, J) = reshape(T.(mod.((1:D*J) .* 0.6180339887498949, 1) .- 1 /
       end
       # the kernels have the window width and the window function as type parameters: every
       # width and window the planner can choose
-      for W in 4:16, window in (KaiserBessel(), ExpSemicircle())
+      for W in 4:16, window in (KaiserBessel(), ExpSemicircle(), ProlateSpheroidal())
         p = plan_nfft(NFFTBackend(), k, N; window, W, σ = 2.0)
         f = ones(Complex{T}, N)
         y = p * f

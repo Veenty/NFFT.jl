@@ -8,7 +8,8 @@
 # keeps the cores in registries of concrete type.
 
 using NFFT
-using NFFT: NFFTCore, SymKernel, KaiserBessel, FFTLBackend, kb_window, es_window, grid_size,
+using NFFT: NFFTCore, SymKernel, KaiserBessel, ProlateSpheroidal, ProlateFunction, FFTLBackend, kb_window,
+            es_window, grid_size,
             choose_kernels, make_kernel, trafo_core!, adjoint_core!
 
 # NFFT.jl calls no BLAS or LAPACK routine (planning has its own least squares and quadrature): the
@@ -33,15 +34,23 @@ const STRATEGIES = (:single, :slices, :lead, :trail)
 # Element types of the input and the output of a transform.
 eltypes(X, T) = X === :nfft ? (Complex{T}, Complex{T}) : X === :rnfft ? (Complex{T}, T) : (T, T)
 
-# The window of a table entry as one callable type for both families (Kaiser–Bessel and
-# exponential of semicircle): the planning code is compiled once instead of once per family.
+# The window of a table entry as one callable type for the three families (Kaiser–Bessel,
+# exponential of semicircle, prolate): the planning code is compiled once instead of once per
+# family. The prolate's Legendre coefficients (Float64: the library fits in Float64) are empty for
+# the other families.
 struct TableWindow
-  kb::Bool
+  family::Int          # 0: Kaiser–Bessel, 1: exponential of semicircle, 2: prolate
   W::Int
   β::Float64
   e0::Float64
+  prolate::ProlateFunction
 end
-(w::TableWindow)(z) = w.kb ? kb_window(z, w.W, w.β) : es_window(z, w.W, w.β, w.e0)
+function TableWindow(e)
+  family = e.window isa KaiserBessel ? 0 : e.window isa ProlateSpheroidal ? 2 : 1
+  TableWindow(family, e.W, e.β, e.e0, family == 2 ? ProlateFunction(e.W, e.β) : ProlateFunction(e.W, e.β, Float64[]))
+end
+(w::TableWindow)(z) = w.family == 0 ? kb_window(z, w.W, w.β) : w.family == 1 ? es_window(z, w.W, w.β, w.e0) :
+                      w.prolate(Float64(z))
 
 plan_type(X) = X === :nfft ? NFFTPlan : X === :rnfft ? RNFFTPlan : X === :nfct ? NFCTPlan : NFSTPlan
 kernel_type(T, W) = SymKernel{W,cld(W, 2),cld(W + 4, 2),(W + 4) ÷ 2,T}
@@ -183,7 +192,7 @@ function create_plan(::Val{X}, ::Type{T}, N::NTuple{D,Int}, k, e, nthreads, L1, 
   J = size(k, 2)
   W = e.W
   st, parallel = strategy(X, D, N, J, L1, L3, nthreads)
-  φ = TableWindow(e.window isa KaiserBessel, W, e.β, e.e0)
+  φ = TableWindow(e)
   with_width(W, T) do w
     kernel = make_kernel(φ, w, T)
     with_strategy(st) do s
@@ -412,7 +421,7 @@ function create_nnfft(::Type{T}, ::Val{D}, J::Int, kp::Ptr{Float64}, N::Int, yp:
   y0, Y = NFFT.centre(Val(D), yc)
   k0, K = NFFT.centre(Val(D), kc)
   outer, e2, n, _ = NFFT.choose_nnfft(reltol, Y, K, N, J, T; Wmax=last(widths(T)))
-  φ = TableWindow(outer.window isa KaiserBessel, outer.W, outer.β, outer.e0)
+  φ = TableWindow(outer)
   ys, xs, pre, post = NFFT.nnfft_nodes(Val(D), kc, yc, y0, k0, K, outer, n, φ, nthreads)
   with_width(outer.W, T) do w
     spread = make_spread(T, ys, n, outer.W, φ, make_kernel(φ, w, T), nthreads)

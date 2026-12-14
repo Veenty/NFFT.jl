@@ -51,7 +51,7 @@ function NFFTCore(k::AbstractMatrix, N::NTuple{D,Int}, Ñ::NTuple{D,Int}, W, φ:
   h = halo(W)
   gp = Array{Complex{T}}(undef, padded_size(Ñ, W))   # zeroed by every transform
   g = interior(gp, h, Ñ)
-  binned = @stage :sort Binned(k, Ñ, B, nthreads)
+  binned = @stage :sort Binned(k, Ñ, B, nthreads, T)
   nt = stage_tasks(N, Ñ, W, size(k, 2), size(gp), nthreads)
   NFFTCore(N, Ñ, W, B, K, invphi, binned, gp, unkept_runs(N, Ñ, h, size(gp), nthreads),
            PassFFT(fft, g, N, Val(:fwd); nthreads=nt.fft), PassFFT(fft, g, N, Val(:bwd); nthreads=nt.fft),
@@ -109,8 +109,8 @@ NFFT plan of NFFT.jl, created by `plan_nfft(k, N; kwargs...)` or `NFFTPlan(k, N;
 Generic options (every AbstractNFFTs implementation): `reltol` (default 1e-8), `dims`, `eltype`,
 `storage`, `nthreads`. Options of NFFT.jl:
 
-* `window`: `:auto` (default; all windows with a parameter table compete), `KaiserBessel()`,
-  `ExpSemicircle()` or a `CustomWindow` (needs `W` and `σ`)
+* `window`: `:auto` (default; the Kaiser–Bessel, ES and prolate windows compete), `KaiserBessel()`,
+  `ExpSemicircle()`, `ProlateSpheroidal()` or a `CustomWindow` (needs `W` and `σ`)
 * `W`: window width (integer, odd allowed; W = 2m in the notation of Knopp et al. 2023)
 * `σ`: oversampling factor
 * `fft`: FFT backend, `FFTLBackend()` (default) or `FFTWBackend()` (`using FFTW`), see
@@ -149,7 +149,7 @@ NFFTPlan(k::AbstractMatrix, N::NTuple{D,Int}, g::GenericOptions; kwargs...) wher
 function make_core(::Type{<:NFFTPlan}, k, Nd, kernel::KernelEntry, ::Type{T}, fft, tilesize, gridsize, nthreads,
                    storage, L1, L3) where {T}
   Ñ = plan_grid(kernel, Nd, gridsize)
-  φ = window_function(kernel)
+  φ = window_function(kernel, T)
   storage <: Array || return device_core(storage, k, Nd, Ñ, kernel.W, φ, T, nthreads, L1, L3, fft)
   c = NFFTCore(k, Nd, Ñ, kernel.W, φ, T, fft, tilesize, nthreads)
   ABLATION[] === ABLATION_DEFAULT ? c : ablated_core(c, k)
@@ -164,7 +164,7 @@ batch_strategy(::Type{<:NFFTPlan}, Dd, L1, L3) = Dd > 2 ? :loop : L3 == 1 ? :lea
 function batch_engine(strategy, k, Nd, kernel::KernelEntry, ::Type{T}, fft, tilesize, gridsize, nthreads, L1,
                       L3) where {T}
   Ñ = plan_grid(kernel, Nd, gridsize)
-  c = BatchCore(k, Nd, Ñ, kernel.W, window_function(kernel), T, fft, L1 * L3, tilesize, nthreads)
+  c = BatchCore(k, Nd, Ñ, kernel.W, window_function(kernel, T), T, fft, L1 * L3, tilesize, nthreads)
   strategy === :lead && return :lead, c
   :trail, TrailCore(c, Array{Complex{T}}(undef, L3, Nd...), Array{Complex{T}}(undef, L3, size(k, 2)))
 end

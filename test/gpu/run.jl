@@ -10,6 +10,6 @@ Pkg.activate(; temp=true)
 Pkg.develop([PackageSpec(path=joinpath(root, "lib", "AbstractNFFTs")),
              PackageSpec(path=joinpath(root, "lib", "NFFTTools")),
              PackageSpec(path=root)])
-Pkg.add([BACKENDS[backend], "Test", "Random", "LinearAlgebra"])
+Pkg.add([BACKENDS[backend], "MultiFloats", "Test", "Random", "LinearAlgebra"])
 
 include(joinpath(@__DIR__, "$backend.jl"))

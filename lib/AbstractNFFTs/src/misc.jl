@@ -23,7 +23,9 @@ const DEFAULT_RELTOL = 1e-8
 Relative error requested from a plan with real element type `T` when `reltol` is not given:
 `DEFAULT_RELTOL`, or `100 * eps(T)` where that is larger (`Float32`: 1.2e-5, `Float16`: 0.098).
 """
-default_reltol(::Type{T}) where {T} = max(DEFAULT_RELTOL, 100 * Float64(eps(T)))
+default_reltol(::Type{T}) where {T} = max(DEFAULT_RELTOL, 100 * eps64(T))
+# eps(T) as Float64, through BigFloat for types without a conversion to Float64 (MultiFloats.jl)
+eps64(::Type{T}) where {T} = (e = eps(T); applicable(Float64, e) ? Float64(e) : Float64(BigFloat(e)))
 
 """
     GenericOptions

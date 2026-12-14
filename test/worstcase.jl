@@ -37,5 +37,28 @@
     end
     @test worst <= tol
   end
+
+  # the kernel table: est_sup (the planner's bound) covers the 1D error of single modes up to the
+  # band edge at nodes of one offset, per entry (entries whose shape parameters were re-optimised
+  # for est_sup, which lowered it 0.55–0.7×); Ñ = σN exactly, so that the band edge is 1/(2σ)
+  for (w, W, σ) in ((ExpSemicircle(), 4, 2.0), (ExpSemicircle(), 7, 1.25), (ExpSemicircle(), 9, 1.5),
+                    (ExpSemicircle(), 12, 2.0), (KaiserBessel(), 8, 1.25), (KaiserBessel(), 12, 2.0))
+    e = only(filter(e -> e.window == w && e.W == W && e.σ == σ, NFFT.KERNEL_TABLE))
+    N = (64,); Ñ = round(Int, σ * N[1])
+    bound = NFFT.window_error(e, 1) + NFFT.error_floor(N, Float64)
+    worst = 0.0
+    for t in 0:1/32:31/32
+      k = reshape([(rand(rng, 0:Ñ-1) + t) / Ñ - 0.5 for _ in 1:16], 1, :)
+      p = plan_nfft(k, N; window=w, W, σ)
+      @test oversampled_size(p) == (Ñ,)
+      q = NDFTPlan(k, N)
+      for m in (1, 2, 3, N[1] ÷ 4, N[1] - 1, N[1])
+        f = zeros(ComplexF64, N); f[m] = 1
+        worst = max(worst, relerr(p * f, q * f))
+      end
+    end
+    @test worst <= bound
+    @test worst >= 0.3 * bound      # the bound is attained up to the offsets and modes sampled here
+  end
 end
 

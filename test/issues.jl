@@ -62,8 +62,8 @@
     @test nodes(r) == abs.(k0) ./ 2
   end
 
-  # The direct plans sum in double precision but round the phase k·n, so their predicted error is
-  # positive and grows with N.
+  # The direct plans sum in double precision with phases reduced exactly mod 1: their predicted error
+  # is positive and grows with the number of terms, ≈ eps·√prod(N), not with eps·N.
   @testset "accuracy of the direct plans" begin
     setprecision(BigFloat, 128) do
       for T in (Float32, Float64)
@@ -72,6 +72,16 @@
         ref = [sum(big(f[n]) * cispi(-2 * big(k[j]) * (n - 1 - 512)) for n in 1:1024) for j in 1:20]
         @test 0 < Float64(norm(p * f - ref) / norm(ref)) <= accuracy(p)
         @test accuracy(NNDFTPlan(k, 2 .* k)) > 0
+      end
+      # a single mode at the band edge, nodes with full mantissas: only the phase is rounded
+      k = (rand(1, 20) .- 0.5) .* (1 - 2.0^-20) .+ 2.0^-30 .* randn(1, 20)
+      N = 2^14; f = zeros(ComplexF64, N); f[1] = 1
+      ref = [cispi(-2 * big(k[j]) * (-N ÷ 2)) for j in 1:20]
+      @test Float64(norm(NDFTPlan(k, N) * f - ref) / norm(ref)) < 4eps()
+      g = zeros(N); g[N] = 1
+      for (P, fn, n) in ((NDCTPlan, cospi, N - 1), (NDSTPlan, sinpi, N))
+        r = [fn(2 * big(abs(k[j]) / 2) * n) for j in 1:20]
+        @test Float64(norm(P(abs.(k) ./ 2, N) * g - r) / norm(r)) < 4eps()
       end
     end
   end

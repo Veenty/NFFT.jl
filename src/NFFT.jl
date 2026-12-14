@@ -9,7 +9,7 @@ using Reexport
 using AbstractNFFTs: AdjointPlan
 
 export NFFTBackend, NFFTPlan, NFCTPlan, NFSTPlan, RNFFTPlan, NNFFTPlan, NDFTPlan, NDCTPlan, NDSTPlan, NNDFTPlan
-export AbstractWindow, KaiserBessel, ExpSemicircle, CustomWindow
+export AbstractWindow, KaiserBessel, ExpSemicircle, ProlateSpheroidal, CustomWindow
 export AbstractFFTBackend, FFTWBackend, FFTABackend, FFTLBackend, AbstractFFTsBackend
 
 """
@@ -31,6 +31,7 @@ include("fft.jl")
 include("resampling.jl")
 include("correction.jl")
 include("parameters.jl")
+include("prolate.jl")
 include("batch.jl")
 include("plan.jl")
 include("ablation.jl")

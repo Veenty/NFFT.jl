@@ -29,8 +29,8 @@ The cost grows with the product of the extents of `k` and `y` (the size of the i
 4σ²·Y·K per dimension), not with their numbers. With an array size `N` (M dimensions), `dims`
 selects the dimension of the sources; the transform maps it to the targets and passes the other
 dimensions through, one slice after the other. Generic options `reltol`, `eltype`, `storage`,
-`nthreads`; restrictions of the inner NFFT `window` (`:auto`, `KaiserBessel()` or
-`ExpSemicircle()`), `W` and `σ`, and its FFT backend `fft`, as for [`NFFTPlan`](@ref).
+`nthreads`; restrictions of the inner NFFT `window` (`:auto`, `KaiserBessel()`, `ExpSemicircle()`
+or `ProlateSpheroidal()`), `W` and `σ`, and its FFT backend `fft`, as for [`NFFTPlan`](@ref).
 """
 mutable struct NNFFTPlan{T,D,M} <: AbstractNNFFTPlan{T,M,M}
   N::Int                       # number of sources
@@ -108,7 +108,7 @@ function nnfft_plan(::Val{D}, k, y, kc, yc, g::GenericOptions{T}, Nin::NTuple{M,
     NFFTCore(ys, n, n, outer.W, φ, T, nothing, nothing, g.nthreads) :
     device_core(g.storage, ys, n, n, outer.W, φ, T, g.nthreads, 1, 1, nothing)
   # the kernel is fixed by the choice above; below the reachable error the tolerance only must stay positive
-  inner = plan_nfft(NFFTBackend(), xs, n; reltol=max((g.reltol - acc.outer) / outer.amp, Float64(eps(wide(T)))), eltype=T, storage=g.storage,
+  inner = plan_nfft(NFFTBackend(), xs, n; reltol=max((g.reltol - acc.outer) / outer.amp, f64(eps(wide(T)))), eltype=T, storage=g.storage,
                     nthreads=g.nthreads, window=e2.window, W=e2.W, σ=e2.σ, fft)
   S = g.storage
   store(v) = to_storage(S, Complex{T}.(v))
@@ -154,15 +154,17 @@ function nnfft_nodes(::Val{D}, kc, yc, y0, k0, K, outer, n, φ::F, nthreads) whe
   # the division by φ̂; |h k′| ≤ 1/(2σ₁)
   ft = WindowFT(φ, outer.W, 1 / (2σ1), R)
   pre = Vector{Complex{R}}(undef, N)
-  @maybe_threads nthreads for r in chunks(1:N, nthreads)
-    for l in r
-      pre[l] = cispi(-2 * sum(ntuple(d -> k0[d] * (yc[d, l] - y0[d]), Val(D))))
-    end
-  end
   post = Vector{Complex{R}}(undef, J)
-  @maybe_threads nthreads for r in chunks(1:J, nthreads)
-    for j in r
-      post[j] = cispi(-2 * sum(ntuple(d -> kc[d, j] * y0[d], Val(D)))) / prod(ntuple(d -> ft(abs(xs[d, j])), Val(D)))
+  with_precomp(R) do
+    @maybe_threads nthreads for r in chunks(1:N, nthreads)
+      for l in r
+        pre[l] = precomp_call(cispi, -2 * sum(ntuple(d -> k0[d] * (yc[d, l] - y0[d]), Val(D))))
+      end
+    end
+    @maybe_threads nthreads for r in chunks(1:J, nthreads)
+      for j in r
+        post[j] = precomp_call(cispi, -2 * sum(ntuple(d -> kc[d, j] * y0[d], Val(D)))) / prod(ntuple(d -> ft(abs(xs[d, j])), Val(D)))
+      end
     end
   end
   ys, xs, pre, post
@@ -176,32 +178,34 @@ end
 function choose_nnfft(reltol, Y::NTuple{D}, K::NTuple{D}, N, J, ::Type{T}; window=:auto, W=nothing, σ=nothing,
                       fft=nothing, Wmax=typemax(Int)) where {D,T}
   check_window_options(W, σ)
-  window === :auto || window isa Union{KaiserBessel,ExpSemicircle} ||
-    throw(ArgumentError("window must be :auto, KaiserBessel() or ExpSemicircle(), got $window"))
+  window === :auto || window isa Union{KaiserBessel,ExpSemicircle,ProlateSpheroidal} ||
+    throw(ArgumentError("window must be :auto, KaiserBessel(), ExpSemicircle() or ProlateSpheroidal(), got $window"))
   a, a1, b, c = COST_COEF[min(D, 3)]
-  grid(e1) = ntuple(d -> smooth_size(ceil(Int, 4 * e1.σ * Y[d] * K[d]) + e1.W + 2), Val(D))
+  grid(e1) = ntuple(d -> smooth_size(ceil_int(4 * e1.σ * Y[d] * K[d]) + e1.W + 2), Val(D))
   inner = filter(e -> e.W <= Wmax, kernel_candidates(window, W, σ, T))
   isempty(inner) && throw(ArgumentError("no kernel for window = $window, W = $W, σ = $σ with W ≤ $Wmax"))
   # Only kernels on the Pareto front matter: an inner kernel is dropped if another one is at least as
   # accurate with no larger W and σ, an outer one if another one also has no larger amplification.
-  ε(e) = window_error(e, D) + 10 * Float64(eps(T)) * e.amp
+  # the outer window divides by its plain φ̂ (WindowFT), the inner NFFT is a plan of its own
+  ε(e) = window_error(e, D) + amp_error(e, T, D)
+  εo(e) = window_error(e, D) + amp_error(e, T, D; precise=false)
   inner = pareto_front(inner, e -> (ε(e), e.W, e.σ))
   outer = pareto_front(filter(e -> e.W <= Wmax, eps(T) < eps(Float64) ? vcat(KERNEL_TABLE, EXTENDED_KERNELS) : KERNEL_TABLE),
-                       e -> (ε(e), e.W, e.σ, e.amp))
+                       e -> (εo(e), e.W, e.σ, e.amp))
   # inner error without the floor (which depends on n), and the n-independent cost per kernel
   ε2 = [ε(e) for e in inner]
   c2 = [a * J * e.W^D + a1 * J * e.W for e in inner]
   σ2 = [e.σ^D for e in inner]
   # target: reltol; out of reach (as for the NFFT) it throws
-  fl(e1) = error_floor(grid(e1), T)
+  fl(e1) = nnfft_floor(grid(e1), T)
   ff(e1) = fft_error(fft, grid(e1), T)    # the inner grid is σ₂ times larger: a lower bound
-  emin = minimum(e1 -> ε(e1) + fl(e1) + e1.amp * (minimum(ε2) + fl(e1) + ff(e1)), outer)
+  emin = minimum(e1 -> εo(e1) + fl(e1) + e1.amp * (minimum(ε2) + fl(e1) + ff(e1)), outer)
   fixed = W !== nothing && σ !== nothing
   fixed || check_reach(emin, reltol, "$N sources, $J targets", T, window, W, σ)
-  best = cheapest_pair(reltol, outer, inner, ε, ε2, c2, σ2, grid, fft, N, a, a1, c, b, D, T)
+  best = cheapest_pair(reltol, outer, inner, εo, ε2, c2, σ2, grid, fft, N, a, a1, c, b, D, T)
   # W and σ fixed by the user: the most accurate combination if none reaches reltol; otherwise emin
   # is only a lower bound (the inner grid is larger than n), and no combination means out of reach
-  best === nothing && fixed && (best = cheapest_pair(1.5emin, outer, inner, ε, ε2, c2, σ2, grid, fft, N, a, a1, c, b, D, T))
+  best === nothing && fixed && (best = cheapest_pair(1.5emin, outer, inner, εo, ε2, c2, σ2, grid, fft, N, a, a1, c, b, D, T))
   best === nothing && throw(ArgumentError("reltol = $reltol is out of reach for eltype $T, $N sources, $J targets: " *
                                           "no pair of spreading window and inner kernel reaches it"))
   e1, e2, n, ε1 = best
@@ -215,7 +219,7 @@ function cheapest_pair(tol, outer, inner, ε::F, ε2, c2, σ2, grid::G, fft, N, 
   for e1 in outer
     ε(e1) <= tol || continue
     n = grid(e1)
-    f = error_floor(n, T)
+    f = nnfft_floor(n, T)
     ε1 = ε(e1) + f
     ε1 <= tol || continue
     tol2 = (tol - ε1) / e1.amp - f

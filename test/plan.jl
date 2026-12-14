@@ -85,7 +85,15 @@ using FFTW
     end
     # the most accurate kernel is reachable, anything below it an error
     best = minimum(NFFT.predicted_error(e, N, Float64) for e in NFFT.kernel_candidates(:auto, nothing, nothing, Float64))
-    @test best < 2e-13   # 2D: the window as evaluated reaches ≈ 7e-14 per dimension (est_sup, W ≥ 14)
+    @test best < 3e-14   # 2D, 24 × 20: est_sup down to 2e-15 per dimension (W = 16), rounding floor ≈ 1e-14
+    # the table, optimised per (W, σ) for est_sup: est_sup falls with σ for each family and W (above
+    # the rounding floor), and the family with a free exponent is at least as good as Kaiser–Bessel
+    for w in (KaiserBessel(), ExpSemicircle()), W in 4:16
+      es = [e.est for e in sort(filter(e -> e.window == w && e.W == W, NFFT.KERNEL_TABLE); by=e -> e.σ)]
+      @test all(i -> es[i] <= es[i-1] || es[i] < 1e-13, 2:length(es))
+    end
+    kb = Dict((e.W, e.σ) => e.est for e in NFFT.KERNEL_TABLE if e.window == KaiserBessel())
+    @test all(e -> e.window != ExpSemicircle() || e.est <= 1.05 * kb[(e.W, e.σ)] || e.est < 1e-13, NFFT.KERNEL_TABLE)
     @test accuracy(plan_nfft(k, N; reltol=best)) == best
     @test_throws ArgumentError plan_nfft(k, N; reltol=best / 2)
     @test_throws ArgumentError plan_nfft(Float32.(k), N; reltol=1e-9)
@@ -116,12 +124,12 @@ using FFTW
     NFFT.set_cost_model!(Array, Float64, nothing)
     @test e.σ <= 1.25   # the smallest grid (σ = 1.2 and 1.25 round to the same size)
     # Wmax (the C library's compiled widths): a narrower window on a larger grid that still reaches
-    # reltol (3D Float32 at 1e-4: W = 9 without the bound), or an error
+    # reltol (3D Float32 at 1e-4: W = 7 without the bound), or an error
     k3 = rand(rng, 3, 60) .- 0.5; f3 = randn(rng, ComplexF32, 12, 9, 6); v3 = randn(rng, ComplexF32, 60)
-    @test first(NFFT.choose_kernels(1e-4, (12, 9, 6), 60, Float32))[1].W > 8
-    for tol in (1e-4, 1e-5)
-      e, err = first(NFFT.choose_kernels(tol, (12, 9, 6), 60, Float32; Wmax=8))
-      @test e.W <= 8 && err <= tol
+    @test first(NFFT.choose_kernels(1e-4, (12, 9, 6), 60, Float32))[1].W > 6
+    for (tol, Wmax) in ((1e-4, 6), (1e-5, 8))
+      e, err = first(NFFT.choose_kernels(tol, (12, 9, 6), 60, Float32; Wmax))
+      @test e.W <= Wmax && err <= tol
       p = plan_nfft(Float32.(k3), (12, 9, 6); window=e.window, W=e.W, σ=e.σ)
       ref = NDFTPlan(Float64.(Float32.(k3)), (12, 9, 6))
       @test relerr(p * f3, ref * ComplexF64.(f3)) <= tol
@@ -201,5 +209,76 @@ using FFTW
     p = plan_nfft(k, N)
     @test occursin("NFFTPlan", sprint(show, p))
     @test occursin("Adjoint", sprint(show, adjoint(p)))
+  end
+
+  # The grid position x·Ñ = i + t is exact but for the rounding of t: also for nodes whose product,
+  # rounded once, lands on the other side of an integer (x = (m ± δ)/Ñ) and for x < 0 (x + 1 rounded).
+  @testset "exact grid positions" begin
+    setprecision(BigFloat, 256) do
+      rng = Xoshiro(9)
+      for Ñ in (640, 1000, 2^14 * 3, 2^12)
+        xs = Float64[]
+        for _ in 1:300, δ in (-1e-9, -1e-13, 1e-13, 1e-9)
+          push!(xs, Float64((rand(rng, -Ñ÷2:Ñ÷2-1) + big(δ)) / Ñ))
+        end
+        append!(xs, rand(rng, 1000) .- 0.5, (-1e-300, -2.0^-60, -0.0, 0.0, -0.5, prevfloat(0.5)))
+        crossed = 0
+        for x in xs
+          u = mod(big(x) * Ñ, Ñ)
+          i, t = NFFT.gridsplit(x, Ñ, Float64)
+          @test 0 <= i < Ñ && 0 <= t < 1
+          d = (i + big(t)) - u
+          @test min(abs(d), abs(d - Ñ), abs(d + Ñ)) <= eps()
+          # the single rounding of the product (x + 1 for x < 0)
+          v = (x < 0 ? x + 1 : x) * Ñ
+          crossed += floor(v) != floor(u)
+        end
+        Ñ == 2^12 || @test crossed > 0      # the naive product misplaced some of these nodes
+      end
+      # Float32 nodes (not tiny): i + t is exact
+      for x in rand(rng, Float32, 100) .- 0.5f0
+        i, t = NFFT.gridsplit(x, 1000, Float64)
+        @test i + big(t) == mod(big(x) * 1000, 1000)
+      end
+    end
+    # end to end: nodes just off integer grid positions, the most accurate plan against the direct
+    # sum (whose phases are exact as well); rounding the product once gave errors of ≈ 2·eps·N per node
+    rng = Xoshiro(10)
+    Nl = (4096,)
+    best = minimum(NFFT.predicted_error(e, Nl, Float64) for e in NFFT.kernel_candidates(:auto, nothing, nothing, Float64))
+    p = plan_nfft(rand(rng, 1, 4) .- 0.5, Nl; reltol=best)
+    Ñ = NFFT.oversampled_size(p)[1]
+    kl = reshape([Float64((rand(rng, 0:Ñ-1) + big(δ)) / Ñ - big(0.5)) for δ in (-1e-12, 1e-12, -1e-14) for _ in 1:8], 1, :)
+    NFFT.nodes!(p, kl)
+    q = NDFTPlan(kl, Nl)
+    for m in (1, 2, 4096, 1025)
+      fl = zeros(ComplexF64, Nl); fl[m] = 1
+      @test relerr(p * fl, q * fl) <= accuracy(p)
+    end
+    @test accuracy(p) < 3e-14        # the rounding floor no longer grows with N
+    @test accuracy(q) < 1e-13
+  end
+
+  # Correction factors in BigFloat where their rounding in Float64 (up to 22·eps·A at the band edge)
+  # would be a sizable part of the error: off by ≈ eps·(1 + log A) instead.
+  @testset "precise correction factors" begin
+    e = only(filter(e -> e.window == KaiserBessel() && e.W == 16 && e.σ == 2.0, NFFT.KERNEL_TABLE))
+    @test NFFT.precise_ft(e, Float64) && !NFFT.precise_ft(e, Float32)
+    @test !NFFT.precise_ft(only(filter(e -> e.window == KaiserBessel() && e.W == 8 && e.σ == 2.0, NFFT.KERNEL_TABLE)), Float64)
+    φ = NFFT.window_function(e)
+    for (n, Ñ) in ((7, 16), (64, 128), (1000, 2000))
+      a = NFFT.kernel_ft(NFFT.PlanWindow(φ, true), 16, n, Ñ, Float64)
+      b = NFFT.kernel_ft(φ, 16, n, Ñ, Float64)
+      ref = setprecision(BigFloat, 256) do
+        q = NFFT.window_quadrature(φ, 16, BigFloat)
+        [Float64(q(big(k) / Ñ)) for k in -n÷2:n-n÷2-1]
+      end
+      @test maximum(abs.(a ./ ref .- 1)) <= 2 * (1 + log(e.amp)) * eps()
+      n > 7 && @test maximum(abs.(b ./ ref .- 1)) > maximum(abs.(a ./ ref .- 1))
+    end
+    @test NFFT.kernel_ft(NFFT.PlanWindow(φ, true), 16, 1, 16, Float64) ≈ NFFT.kernel_ft(φ, 16, 1, 16, Float64)
+    # a window whose φ̂ changes sign within the band falls back to the plain interpolant
+    ψ = z -> abs(z) < 2 ? 1.0 : 0.0          # φ̂ = sin(4πξ)/(πξ), zero at ξ = 1/4
+    @test NFFT.kernel_ft(NFFT.PlanWindow(ψ, true), 4, 200, 220, Float64) == NFFT.kernel_ft(ψ, 4, 200, 220, Float64)
   end
 end

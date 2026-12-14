@@ -58,8 +58,48 @@ chunks(r, k) = isempty(r) ? typeof(r[1:0])[] :
   [r[i:min(i + cld(length(r), k) - 1, end)] for i in 1:cld(length(r), k):length(r)]
 
 # Working precision of the precomputation (window fit, φ̂, grid positions, NDFT phases): Float64, or
-# T where T is wider (Double64, Float128).
-wide(::Type{T}) where {T} = promote_type(T, Float64)
+# T where T is wider (Double64, Float128). Chosen by precision, not by promotion: MultiFloats.jl
+# promotes Float64 to its Float32x2, which has fewer bits (48).
+wide(::Type{T}) where {T} = eps(T) < eps(Float64) ? promote_type(T, Float64) : Float64
+
+# x as Float64, also for types without a Float64 conversion (MultiFloats' Float32x2)
+f64(x) = applicable(Float64, x) ? Float64(x) : Float64(BigFloat(x))
+# x in wide(typeof(x))
+@inline towide(x) = wide(typeof(x)) === Float64 ? f64(x) : convert(wide(typeof(x)), x)
+
+# Number type of the parts of the precomputation in precision R = wide(T) that evaluate transcendental
+# functions (window fit, Gauss–Legendre rule, Chebyshev coefficients of φ̂, the phases of the NNFFT
+# and of the NDFT): R itself, or BigFloat for a type without cospi, sinh and the like of its own. The
+# package extension of such a type sets it (MultiFloats.jl, whose Float32x3 is its own wide type and
+# has exp and log but no cospi). The results are rounded to R once; the O(N) and O(J) arithmetic
+# (Clenshaw evaluation at the modes, grid positions) stays in R.
+precomp_type(::Type{R}) where {R} = R
+
+# f() with BigFloat arithmetic at precomp_bits(R) where precomp_type(R) is BigFloat, else f() as it is.
+# The precision is fixed, so that plans do not depend on the global BigFloat precision. setprecision
+# sets it for f and the tasks f spawns: task-local from Julia 1.12, before that the global precision
+# is set and restored.
+with_precomp(f, ::Type{R}) where {R} = precomp_type(R) === BigFloat ? setprecision(f, BigFloat, precomp_bits(R)) : f()
+# The 256 bits of Julia's default, so that before Julia 1.12 plans made concurrently on several
+# threads set and restore the same global value; for types beyond 223 bits, their bits and 32 more (the
+# monomial fit of the window loses up to ≈ 30 bits to the condition of its Vandermonde matrix). For
+# Float32x3 (69 bits) 102 bits give the same φ̂ and window-fit error and would take 15 instead of
+# 21 ms for the window fit (W = 17, Apple M4 Max).
+precomp_bits(::Type{R}) where {R} = max(256, ceil(Int, -log2(f64(eps(R)))) + 33)
+
+# f(x) for a transcendental f (cispi, cospi, sinpi) in the precision of x, through BigFloat for the
+# types of `precomp_type`; inside `with_precomp(f, R)`.
+@inline precomp_call(f, x::R) where {R} = precomp_type(R) === BigFloat ? to_type(R, f(BigFloat(x))) : f(x)
+to_type(::Type{R}, z::Complex) where {R} = Complex{R}(R(real(z)), R(imag(z)))
+to_type(::Type{R}, z) where {R} = R(z)
+
+# Double-word element types: the unevaluated sum hi + lo of two floats F, normalized (hi = fl(hi + lo)),
+# such as MultiFloats' Float32x2. `double_word(T)` is F for such a type (set by the package extension of
+# the type), else nothing; `dw_limbs(x)` gives (hi, lo), `dw_value(T, hi, lo)` the value. The GPU
+# resampling has kernels for these types that compute on the limbs (ext/NFFTGPUDoubleWord.jl).
+double_word(::Type) = nothing
+function dw_limbs end
+function dw_value end
 
 # Smallest even n′ ≥ n whose prime factors are 2, 3 and 5 (FFT-friendly grid sizes; FINUFFT's
 # next235(n, 2) in src/common/utils.cpp, while ducc's NUFFT also admits 7 and 11, good_size_complex).

@@ -14,7 +14,7 @@
 module NFFTGPUExt
 
 using NFFT, NFFT.AbstractNFFTs
-using NFFT: halo, gridpos, weights, mirror, FFTL
+using NFFT: halo, weights, mirror, FFTL
 using AbstractFFTs: plan_fft!, plan_bfft!, plan_rfft, plan_brfft
 using LinearAlgebra: LinearAlgebra, mul!
 using GPUArrays: AbstractGPUArray
@@ -42,6 +42,21 @@ const SUB_MAX = 1024
 const SUB_CHUNK = 32
 sub_edge(D) = D == 1 ? 1024 : D == 2 ? 32 : 16
 
+# Adjoint resampling by owned tiles (`adjoint_gather_kernel!`), for element types without atomic
+# additions (MultiFloats' Float32x2, Double64): workgroup size and points per work-item along
+# dimension 1. The tile has GATHER_WORKGROUP · GATHER_SEG points and is independent of W:
+# 512 points, (512,), (16, 32) and (8, 8, 8).
+const GATHER_WORKGROUP = 64
+const GATHER_SEG = 8
+const GATHER_CHUNK = 32
+gather_tile(D) = D == 1 ? (GATHER_SEG * GATHER_WORKGROUP,) :
+                 D == 2 ? (2GATHER_SEG, GATHER_WORKGROUP ÷ 2) : (GATHER_SEG, 8, 8)
+# Element types with atomic additions on some GPU: the subproblem, tile and atomic kernels as before.
+# Other types take the owned tiles where the tile kernel does not fit (1D, 3D with large W).
+atomic_float(::Type{T}) where {T} = T === Float16 || T === Float32 || T === Float64
+# true: the owned tiles for every element type and dimension (tests, benchmarks)
+const FORCE_GATHER = Ref(false)
+
 ## nodes and resampling (shared by all transforms)
 
 # Nodes are sorted by bins of the start of their support in the padded grid; bin edges are the tile
@@ -67,13 +82,22 @@ struct Subproblems{D,P}
   bin::P
 end
 
+# Owned tiles: as `Tiles`, with tiles and bins of edge `gather_tile(D)` and C nodes per chunk.
+struct GatherTiles{D,P}
+  B::NTuple{D,Int}
+  nt::NTuple{D,Int}
+  tstr::NTuple{D,Int}
+  C::Int
+  tileptr::P
+end
+
 struct Nodes{K,O,S,P,TL,SP}
   W::Int
   kernel::K
   offs::O                    # (D, J) Int32: index of support point 0 in the padded grid, minus 1
   ss::S                      # (D, J) fractional coordinates s = 2t − 1 in T
   perm::P                    # binned order → input index
-  tiles::TL                  # Tiles: adjoint resampling by tiles
+  tiles::TL                  # Tiles: adjoint resampling by tiles; GatherTiles: by owned tiles
   subs::SP                   # Subproblems: by subproblems; both nothing: by atomic additions
 end
 
@@ -103,6 +127,14 @@ function sub_edges(D, W, T)
     2sizeof(acc_type(T)) * (b + W)^D + chunk <= LOCAL_BYTES && return ntuple(_ -> b, D)
   end
   nothing
+end
+
+# Tile edges and nodes per chunk of the owned tiles: the tile accumulators (two values per point)
+# and a chunk of node weights, offsets and values in the local memory.
+function gather_edges(D, W, T)
+  B = gather_tile(D)
+  C = min(GATHER_CHUNK, (LOCAL_BYTES - 2sizeof(T) * prod(B)) ÷ (D * (W * sizeof(T) + 4) + 2sizeof(T)))
+  C >= 1 ? (B, C) : nothing
 end
 
 # Accumulation type of the adjoint subproblems: Int32 fixed point for Float32 (Metal has no atomic
@@ -152,18 +184,27 @@ end
 # backends that execute kernels as CPU loops (JLArrays in the tests) do not.
 use_tiles(backend) = true
 
-# Nodes k (CPU) on a periodic grid of Ñ points per dimension (`gridpos`), padded grid of size P.
+# Nodes k (CPU) on a periodic grid of Ñ points per dimension (`NFFT.gridsplit`), padded grid of size P.
 function Nodes(storage, k::Matrix, Ñ::NTuple{D,Int}, P::NTuple{D,Int}, W, φ, ::Type{T}) where {D,T}
   K = NFFT.make_kernel(φ, W, T)
   # binned order: work-items with neighbouring indices touch neighbouring parts of the grid
   gpu = use_tiles(KA.get_backend(storage(Int32[])))
-  Bs = gpu ? sub_edges(D, W, T) : nothing
-  BC = gpu && Bs === nothing ? tile_edges(D, W, T) : nothing
+  # double-word types in 2D and 3D: their own adjoint by colored passes (NFFTGPUDoubleWord.jl)
+  if gpu && isdw(T) && D in (2, 3) && !FORCE_GATHER[] && dw_fits(W, T)
+    offs, ss, perm, db = dw_bins(storage, k, Ñ, P, W, T)
+    return Nodes(W, K, storage(offs), storage(ss), storage(perm), db, nothing)
+  end
+  BG = gpu && (FORCE_GATHER[] || !atomic_float(T)) ? gather_edges(D, W, T) : nothing
+  # without atomics the tile kernel where it fits (2D, 3D up to a width), else the owned tiles
+  Bs = gpu && BG === nothing ? sub_edges(D, W, T) : nothing
+  BC = gpu && Bs === nothing && !FORCE_GATHER[] ? tile_edges(D, W, T) : nothing
+  BC === nothing || (BG = nothing)
   Bt = BC === nothing ? nothing : first(BC)
-  B = something(Bs, Bt, ntuple(_ -> D == 1 ? 1024 : 16, D))
+  B = something(Bs, Bt, BG === nothing ? nothing : first(BG), ntuple(_ -> D == 1 ? 1024 : 16, D))
   nt = cld.(P, B)
   offs, ss, perm, tileptr = bin_nodes(k, Ñ, W, T, B, nt)
-  tiles = Bt === nothing ? nothing : Tiles(B, nt, col_strides(nt), col_strides(B), last(BC), storage(Int32.(tileptr)))
+  tiles = Bt !== nothing ? Tiles(B, nt, col_strides(nt), col_strides(B), last(BC), storage(Int32.(tileptr))) :
+          BG !== nothing ? GatherTiles(B, nt, col_strides(nt), last(BG), storage(Int32.(tileptr))) : nothing
   subs = Bs === nothing ? nothing : subproblems(storage, B, nt, tileptr)
   Nodes(W, K, storage(offs), storage(ss), storage(perm), tiles, subs)
 end
@@ -247,19 +288,23 @@ end
 # grid starting after `o`. Fully unrolled: with loops the weights are indexed at run time and go to
 # local memory (on CUDA 2–3× slower in Float64 from W = 10).
 # Accumulated term by term: a sum over a tuple of the terms keeps all of them live.
-@inline gather(g, o, base, ws, str, ::Val{D}, ::Val{W}) where {D,W} = gather_unrolled(g, o, base, ws, str, Val(D), Val(W))
+@inline gather(g, o, base, ws, str, ::Val{D}, ::Val{W}) where {D,W} =
+  D == 3 && loop_3d(real(eltype(g))) ? gather_loop3(g, o, base, ws, str, Val(W)) :
+  gather_unrolled(g, o, base, ws, str, Val(D), Val(W))
 
 # LLVM 15 (Julia 1.10) compiles the W^3 terms in 3D for minutes from W = 10 on CUDA (W = 13: 135 s
 # against 8 s with LLVM 20). There the last dimension is a loop: W^2 terms per iteration, run time
-# 2–2.5× of the unrolled form in Float64 (W = 10, 13), unchanged in Float32 (W ≤ 8).
-@static if Base.libllvm_version < v"16"
-  @inline function gather(g, o, base, ws, str, ::Val{3}, ::Val{W}) where {W}
-    s = zero(eltype(g))
-    for i in Int32(1):Int32(W)
-      s += @inbounds(ws[3][i]) * gather_unrolled(g, o, base + (i - Int32(1)) * str[3], ws, str, Val(2), Val(W))
-    end
-    s
+# 2–2.5× of the unrolled form in Float64 (W = 10, 13), unchanged in Float32 (W ≤ 8). Multi-word
+# types (MultiFloats' Float32x3) take the loop with every LLVM: each term is tens of instructions,
+# and Metal compiled the unrolled Float32x3 kernel for 2 minutes at W = 11 and did not finish
+# within 10 minutes at W = 17.
+loop_3d(::Type{T}) where {T} = Base.libllvm_version < v"16" || !(T <: Base.IEEEFloat)
+@inline function gather_loop3(g, o, base, ws, str, ::Val{W}) where {W}
+  s = zero(eltype(g))
+  for i in Int32(1):Int32(W)
+    s += @inbounds(ws[3][i]) * gather_unrolled(g, o, base + (i - Int32(1)) * str[3], ws, str, Val(2), Val(W))
   end
+  s
 end
 
 @generated function gather_unrolled(g, o, base, ws, str, ::Val{D}, ::Val{W}) where {D,W}
@@ -388,6 +433,122 @@ real_view(gp::AbstractArray{<:Real}) = reshape(gp, 1, size(gp)...)
       @inbounds gp[gi..., lb] = grid_value(eltype(gp), bre[i], bim[i])
     end
   end
+end
+
+# Adjoint resampling by owned tiles, without atomics and deterministic, for any D and W: one
+# workgroup per tile of the padded grid (edges B = `gather_tile(D)`) and transform. Every work-item
+# owns GATHER_SEG consecutive points along dimension 1 in one row of the tile and alone adds to them
+# (in local memory), so that the nodes need no barrier between them; the barriers only separate the
+# chunks of node weights, offsets and values. The nodes that reach the tile are those of the
+# cld(W − 1, B_d) + 1 bins before it per dimension (bins and tiles have the same edges); the bins
+# along dimension 1 are contiguous in the binned order, one range per row of bins. For each node of
+# a chunk, a work-item whose row lies in the support (dimensions 2…D) adds the intersection of the
+# support with its points along dimension 1. Sums in T in the order of the nodes, as on the CPU.
+# The tiles cover the padded grid exactly once.
+@kernel function adjoint_gather_kernel!(gp, K, @Const(offs), @Const(ss), @Const(perm), @Const(vals),
+                                        @Const(tileptr), nt, tstr, L1, ::Val{D}, ::Val{W}, ::Val{B},
+                                        ::Val{S}, ::Val{KS}, ::Val{C}, ::Type{T}, ::Type{G}) where {D,W,B,S,KS,C,T,G}
+  t, lb = batch(@index(Group, Linear), prod(nt))
+  a0, b0 = batch(lb, L1)
+  li = Int32(@index(Local, Linear)) - Int32(1)
+  gs = Int32(GATHER_WORKGROUP)
+  L = Int32(GATHER_SEG)
+  bre = @localmem T (S,)
+  bim = @localmem T (S,)
+  wb = @localmem T (C * D * W,)
+  ob = @localmem Int32 (C * D,)
+  vre = @localmem T (C,)
+  vim = @localmem T (C,)
+  n1 = Int32(B[1] ÷ GATHER_SEG)                 # work-items per row
+  x0 = (li % n1) * L                            # the first own point along dimension 1
+  rc = cart0(UInt32(li ÷ n1), map(Int32, Base.tail(B)))   # the row, dimensions 2…D (0-based)
+  rb = Int32(B[1]) * row_index(rc, map(Int32, Base.tail(B)))
+  tc = cart0(UInt32(t - 1), map(Int32, nt))
+  o = map((x, b) -> x * Int32(b), tc, B)        # the tile covers 0-based padded indices o .+ (0:B-1)
+  x = Int32(0)
+  while x < L
+    @inbounds bre[rb+x0+x+Int32(1)] = zero(T); @inbounds bim[rb+x0+x+Int32(1)] = zero(T)
+    x += Int32(1)
+  end
+  KR = Int32(prod(Base.tail(KS); init=1))
+  r = Int32(0)
+  while r < KR
+    ok, tlo, thi = bin_range(tc, cart0(UInt32(r), map(Int32, Base.tail(KS))), Val(KS), tstr)
+    if ok
+      q0 = @inbounds tileptr[tlo]; q1 = @inbounds tileptr[thi+Int32(1)]    # nodes q0 … q1 − 1
+      qc = q0
+      while qc < q1
+        m = min(Int32(C), q1 - qc)
+        @synchronize
+        a = li
+        while a < m * Int32(D)
+          c = a ÷ Int32(D); d = a - c * Int32(D)
+          q = qc + c
+          ws = weights(K, @inbounds ss[d+1, q])
+          for i in 1:W
+            @inbounds wb[(c * Int32(D) + d) * Int32(W) + i] = ws[i]
+          end
+          @inbounds ob[c * Int32(D) + d + Int32(1)] = offs[d+1, q]
+          a += gs
+        end
+        a = li
+        while a < m
+          v = @inbounds vals[a0, perm[qc + a], b0]
+          @inbounds vre[a+1] = real(v); @inbounds vim[a+1] = imag(v)
+          a += gs
+        end
+        @synchronize
+        c = Int32(0)
+        while c < m
+          inrow, wt = row_weight(wb, ob, c, o, rc, Val(D), Val(W))
+          if inrow
+            # support point i ∈ 1:W at tile index d1 + i − 1 along dimension 1
+            d1 = @inbounds(ob[c * Int32(D) + Int32(1)]) - o[1]
+            lo = max(x0, d1); hi = min(x0 + L - Int32(1), d1 + Int32(W - 1))
+            vr = @inbounds(vre[c+1]) * wt; vi = @inbounds(vim[c+1]) * wt
+            y = lo
+            while y <= hi
+              w = @inbounds wb[c * Int32(D * W) + y - d1 + Int32(1)]
+              @inbounds bre[rb+y+Int32(1)] += w * vr
+              G <: Complex && (@inbounds bim[rb+y+Int32(1)] += w * vi)
+              y += Int32(1)
+            end
+          end
+          c += Int32(1)
+        end
+        qc += Int32(C)
+      end
+    end
+    r += Int32(1)
+  end
+  x = Int32(0)
+  while x < L
+    gi = gather_point(o, x0 + x, rc)
+    if all(map(<=, gi, front(size(gp), Val(D))))
+      @inbounds gp[gi..., lb] = grid_value(eltype(gp), bre[rb+x0+x+Int32(1)], bim[rb+x0+x+Int32(1)])
+    end
+    x += Int32(1)
+  end
+end
+
+# linear index (0-based) of the row rc in the rows of edges e (dimensions 2…D of the tile)
+@inline row_index(rc, e) = sum(map(*, rc, strides_of(e, Val(length(e)))); init=Int32(0))
+# 1-based padded index of tile point x (dimension 1) of row rc
+@inline gather_point(o, x, rc) = (o[1] + x + Int32(1), map((a, b) -> a + b + Int32(1), Base.tail(o), rc)...)
+# Bins of the nodes that reach tile tc in the row of bins tc[2:D] − δ: dimension-1 bins
+# tc[1] − KS[1] + 1 … tc[1] (clipped at 0), as linear bin indices (1-based) tlo … thi.
+@inline function bin_range(tc, δ, ::Val{KS}, tstr) where {KS}
+  cs = map(-, Base.tail(tc), δ)
+  ok = all(map(x -> x >= Int32(0), cs))
+  rest = sum(map((x, s) -> x * Int32(s), cs, Base.tail(tstr)); init=Int32(0))
+  ok, Int32(1) + max(tc[1] - Int32(KS[1] - 1), Int32(0)) + rest, Int32(1) + tc[1] + rest
+end
+# Whether row rc of the tile at o lies in the support of node c in dimensions 2…D, and the product
+# of its weights there.
+@inline function row_weight(wb, ob, c, o, rc, ::Val{D}, ::Val{W}) where {D,W}
+  is = ntuple(k -> o[k+1] + rc[k] + Int32(1) - @inbounds(ob[c * Int32(D) + Int32(k + 1)]), Val(D - 1))
+  all(map(i -> Int32(1) <= i <= Int32(W), is)) || return false, zero(eltype(wb))
+  true, prod(ntuple(k -> @inbounds(wb[(c * Int32(D) + Int32(k)) * Int32(W) + is[k]]), Val(D - 1)); init=one(eltype(wb)))
 end
 
 # Adjoint resampling by subproblems (after cuFINUFFT's subproblems, Shih et al. 2021, and the
@@ -626,6 +787,7 @@ launch(backend, k, args...; ndrange) = prod(ndrange) == 0 || k(backend, WORKGROU
 
 # values (L1, J, L3) at the nodes from the padded grids gp
 function resample!(backend, nd::Nodes, vals, gp, L1, ::Val{D}) where {D}
+  D >= 2 && isdw(real(eltype(gp))) && use_tiles(backend) && return resample_dw!(backend, nd, vals, gp, L1, Val(D))
   P = size(gp)[1:D]; J = length(nd.perm)
   launch(backend, resample_kernel!, vals, vec(gp), nd.kernel, nd.offs, nd.ss, nd.perm, J, L1,
          strides_of(map(Int32, P), Val(D)), prod(P), Val(D), Val(nd.W); ndrange=J * size(gp, D + 1))
@@ -653,8 +815,15 @@ end
 # padded grids gp (all points written) from the values (L1, J, L3)
 function resample_adjoint!(backend, nd::Nodes, gp, vals, L1, ::Val{D}) where {D}
   tl = nd.tiles; sp = nd.subs
-  if sp !== nothing
+  if tl isa DWBins
+    adjoint_dw!(backend, nd, gp, vals, L1, Val(D))
+  elseif sp !== nothing
     adjoint_sub!(backend, nd, gp, vals, L1, 0, Val(D), Val(false))
+  elseif tl isa GatherTiles
+    W = nd.W
+    adjoint_gather_kernel!(backend, GATHER_WORKGROUP)(gp, nd.kernel, nd.offs, nd.ss, nd.perm, vals, tl.tileptr,
+      map(Int32, tl.nt), tl.tstr, L1, Val(D), Val(W), Val(tl.B), Val(prod(tl.B)), Val(map(b -> cld(W - 1, b) + 1, tl.B)), Val(tl.C),
+      real(eltype(gp)), eltype(gp); ndrange=prod(tl.nt) * size(gp, D + 1) * GATHER_WORKGROUP)
   elseif tl === nothing
     fill!(gp, 0)
     launch(backend, resample_adjoint_kernel!, real_view(gp), nd.kernel, nd.offs, nd.ss, nd.perm, vals, L1,
@@ -1291,5 +1460,8 @@ function NFFT.adjoint_core!(f, c::RealGPUCore{S,D}, vals) where {S,D}
 end
 
 # the core handles all batch dimensions at once
+
+
+include("NFFTGPUDoubleWord.jl")
 
 end

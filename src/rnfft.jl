@@ -44,7 +44,7 @@ function RNFFTCore(k::AbstractMatrix, N::NTuple{D,Int}, Ñ::NTuple{D,Int}, W, φ
   Nh = N[1] ÷ 2 + 1
   invphi = invphi === nothing ? rnfft_invphi(φ, W, N, Ñ, T, nthreads) : invphi
   B = B === nothing ? default_tile(D, W) : B
-  binned = binned === nothing ? Binned(k, Ñ, B, nthreads) : binned
+  binned = binned === nothing ? Binned(k, Ñ, B, nthreads, T) : binned
   gp = zeros(T, Ñ .+ W)
   g = interior(gp, halo(W))
   H = zeros(Complex{T}, Ñ[1] ÷ 2 + 1, Base.tail(Ñ)...)
@@ -152,7 +152,7 @@ input_size(::Type{<:RNFFTPlan}, N, dims) = Base.setindex(N, N[first(dims)] ÷ 2 
 
 function make_core(::Type{<:RNFFTPlan}, k, Nd, kernel::KernelEntry, ::Type{T}, fft, tilesize, gridsize, nthreads,
                    storage, L1, L3) where {T}
-  φ = window_function(kernel)
+  φ = window_function(kernel, T)
   Ñ = grid_size(kernel.σ, Nd, kernel.W)
   storage <: Array || return device_rnfft_core(storage, k, Nd, Ñ, kernel.W, φ, T, nthreads, L1, L3, fft)
   RNFFTCore(k, Nd, Ñ, kernel.W, φ, T, fft, tilesize, nthreads)

@@ -17,7 +17,7 @@ size given as third argument, and its `window`, `W` and `σ` apply to its inner 
 | `eltype` | `Float32` or `Float64`, default from the nodes |
 | `storage` | array type of data and workspace, default from the nodes; see [GPU](@ref) |
 | `nthreads` | number of threads, default `Threads.nthreads()` |
-| `window` | `:auto`, `KaiserBessel()`, `ExpSemicircle()`, `CustomWindow(φ)` |
+| `window` | `:auto`, `KaiserBessel()`, `ExpSemicircle()`, `ProlateSpheroidal()`, `CustomWindow(φ)` |
 | `W`, `σ` | window width and oversampling factor |
 | `fft` | FFT backend: `FFTLBackend()` (default), `FFTWBackend()` (needs `using FFTW`) or `FFTABackend()` (needs `using FFTA`; NFFT and NNFFT); on a GPU `FFTLBackend()` (default) or `AbstractFFTsBackend()` |
 | `tilesize` | edge length of the tiles the nodes are sorted into (expert option) |
@@ -68,6 +68,7 @@ nfst_transpose
 AbstractWindow
 KaiserBessel
 ExpSemicircle
+ProlateSpheroidal
 CustomWindow
 AbstractFFTBackend
 FFTWBackend
