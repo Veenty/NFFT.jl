@@ -164,7 +164,19 @@ const GPU_COST = Dict(1 => [0.611, 0.0, 1.23e-7, 4.17e-7, 2.68e-8],
 const GPU_COST_F64 = Dict(1 => [0.0640, 0.0, 1.01e-7, 1.25e-6, 0.0],
                           2 => [0.156, 3.58e-6, 5.42e-8, 8.79e-7, 0.0],
                           3 => [0.208, 4.19e-6, 5.43e-8, 9.70e-7, 0.0])
-NFFT.default_cost(::Type{<:AbstractGPUArray}, T) = GPU_COST
+# Double-word types (NFFT.double_word, e.g. Float32x2) in 3D: fitted on an Apple M4 Max (Metal,
+# Float32x2, FFTL with limb arithmetic) to 168 plans: N = 48³, 112³; 0.03, 0.3 and 3 nodes per mode;
+# W = 4:2:16; σ = 1.25, 1.5, 2, 2.5; a direct + adjoint pair timed after 0.3 s of pairs (the GPU's
+# clock ramps up under load); model/measured 0.37–1.32, 5–95 %. The Float32 model has no grid term
+# in 3D: for Float32x2, whose FFTs are dear, it underestimated these pairs 3.4× in the median and
+# chose kernels up to 2.8× slower than the best (W = 7 on grids 2.2× the modes per dimension; Ewald
+# sums 5× slower than with the kernels this fit chooses), against at most 1.22× with this fit.
+# In 1D and 2D the Float32 model stays: the 2D fit of the same sweep chose wider kernels, which were
+# 2–22 % slower on Ewald sums over clustered nodes (boundary curves) than the Float32 model's choice.
+const GPU_COST_DW = Dict(1 => GPU_COST[1], 2 => GPU_COST[2],
+                         3 => [0.585, 2.97e-6, 2.77e-8, 9.97e-7, 0.0])
+NFFT.default_cost(::Type{<:AbstractGPUArray}, ::Type{T}) where {T} =
+  NFFT.double_word(T) === nothing ? GPU_COST : GPU_COST_DW
 NFFT.default_cost(::Type{<:AbstractGPUArray}, ::Type{Float64}) = GPU_COST_F64
 NFFT.device_cost(S::Type{<:AbstractGPUArray}, T, W, M, J, D) = NFFT.model_cost(S, T, W, M, J, D)
 # Widths whose subproblem tiles do not fit into local memory fall back to the tile kernel or to
