@@ -142,6 +142,14 @@ using FFTW
     p = plan_nfft(k, N; window=gauss, W=8, σ=2.0)
     @test isnan(accuracy(p))
     @test norm(p * f - plan_nfft(k, N; reltol=1e-10) * f) / norm(p * f) < 1e-2
+    # σ = 1 (no oversampling) only with a custom window: the modes near ±N/2 alias at order one, the
+    # low ones stay accurate (callers that weight the modes, such as Ewald sums, bound the rest)
+    @test_throws ArgumentError plan_nfft(k, N; window=KaiserBessel(), W=8, σ=1.0)
+    @test_throws ArgumentError plan_nfft(k, N; window=gauss, W=8, σ=0.9)
+    p1 = plan_nfft(k, N; window=gauss, W=8, σ=1.0)
+    @test NFFT.oversampled_size(p1) == map(NFFT.smooth_size, N)
+    low = zeros(ComplexF64, N); low[(N .÷ 2 .+ 1 .+ 1)...] = 1                # mode (1, 1, …)
+    @test norm(p1 * low - NDFTPlan(k, N) * low) / norm(NDFTPlan(k, N) * low) < 1e-3
     # gridsize: any grid of at least σN points, also with factors 7, 11 and odd
     ref = NDFTPlan(k, N)
     for Ñ in ((56, 44), (49, 33))

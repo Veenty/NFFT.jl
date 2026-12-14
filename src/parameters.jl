@@ -221,7 +221,7 @@ kernel_cost(e::KernelEntry, N::NTuple{D,Int}, J, S=Array, ::Type{T}=Float64) whe
 # error): a CustomWindow as given (its error is unknown), otherwise the `n` cheapest table entries
 # that reach the tolerance (`choose_kernels`).
 function select_kernels(window, W, σ, reltol, N, J, ::Type{T}; Ncost=N, n=1, storage=Array, fft=nothing) where {T}
-  check_window_options(W, σ)
+  check_window_options(W, σ; unit=window isa CustomWindow)
   if window isa CustomWindow
     (W === nothing || σ === nothing) && throw(ArgumentError("a CustomWindow needs W and σ"))
     [(KernelEntry(window, W, σ, NaN, NaN, NaN, NaN), NaN)]
@@ -232,10 +232,15 @@ function select_kernels(window, W, σ, reltol, N, J, ::Type{T}; Ncost=N, n=1, st
   end
 end
 
-# σ ≤ 1 gives a grid smaller than the modes, which then alias.
-function check_window_options(W, σ)
+# σ < 1 gives a grid smaller than the modes, which then alias. σ = 1 (no oversampling, `unit`) only
+# with a CustomWindow: the modes near ±N/2 then carry aliasing of order one, which suits callers
+# that weight the modes so that those near the band edge do not matter (Ewald sums: spreading, FFT,
+# a multiplier divided by the window's transform squared, FFT, interpolation) and bound the error
+# themselves.
+function check_window_options(W, σ; unit=false)
   W === nothing || (W isa Integer && W >= 2) || throw(ArgumentError("W must be an integer ≥ 2, got $W"))
-  σ === nothing || σ > 1 || throw(ArgumentError("σ must be > 1, got $σ"))
+  σ === nothing || σ > 1 || (unit && σ == 1) ||
+    throw(ArgumentError("σ must be > 1 (σ = 1 only with a CustomWindow), got $σ"))
   nothing
 end
 
