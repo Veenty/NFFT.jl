@@ -464,8 +464,8 @@ function adjoint_dw!(backend, nd, gp, vals, L1, ::Val{D}) where {D}
   fill!(gp, 0)
   wbuf = KA.allocate(backend, NTuple{2,F}, max(1, wlen * D * W))
   scr = KA.allocate(backend, NTuple{NV,F}, nx == 0 ? 1 : min(cap, nx) * EZ * S)
-  run(s0, ns, q0, nn, x0) = (nsl = EZ;
-    for l in 1:size(gp, D + 1)
+  run(s0, ns, q0, nn, x0, ls=1:size(gp, D + 1)) = (nsl = EZ;
+    for l in ls
       adjoint_dw_kernel!(backend, DW_WORKGROUP)(gp, scr, wbuf, nd.offs, nd.perm, vals, db.sstart, db.scount, db.sbin,
         db.zptr, Int32(s0 - 1), Int32(nsl), Int32(db.nfirst), Int32(x0), Int32(q0), Int32(nn), nb, L1, l, Val(D), Val(W), Val(B),
         Val(BZ), Val(NV), Val(S), T, F; ndrange=ns * nsl * DW_WORKGROUP)
@@ -479,8 +479,9 @@ function adjoint_dw!(backend, nd, gp, vals, L1, ::Val{D}) where {D}
     q0 = db.xnode[a]
     nn = db.xnode[b+1] - q0
     dw_weights!(backend, wbuf, nd, q0, nn, Val(D))
-    run(db.nfirst + a, b - a + 1, q0, nn, db.nfirst + a - 1)
+    # one transform of the batch at a time: the scratch holds the extra subproblems of one
     for l in 1:size(gp, D + 1)
+      run(db.nfirst + a, b - a + 1, q0, nn, db.nfirst + a - 1, l:l)
       gather_dw_kernel!(backend, D == 3 ? (8, 8, 4) : (16, 16))(gp, scr, db.xfirst, db.xcount, Int32(a), Int32(b), nb, l,
         Val(D), Val(W), Val(B), Val(BZ), Val(NV), T, F; ndrange=size(gp)[1:D])
     end

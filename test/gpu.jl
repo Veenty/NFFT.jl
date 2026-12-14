@@ -183,6 +183,21 @@ isdefined(@__MODULE__, :fftBackends) || (fftBackends = [AbstractFFTsBackend(), F
       h = adjoint(prc) * y
       @test relerr(c64.(Array(adjoint(pr) * arrayType(T.(y)))), h) < 1e-12
       @test relerr(c64.(Array(pr * arrayType(Complex{T}.(h)))), prc * h) < 1e-12
+      # batches (two transforms, batch dimension first and last): each against the single plan; the
+      # extra subproblems of one transform go through the scratch before the next one's
+      for (Nb, dims, sl) in (((2, N...), 2:D+1, (A, l) -> selectdim(A, 1, l)), ((N..., 2), 1:D, (A, l) -> selectdim(A, D + 1, l)))
+        pb = plan_nfft(T.(k), Nb; dims, reltol=1e-10, storage=arrayType, fft)
+        @test pb.core.nodes.tiles isa ext.DWBins
+        vb = randn(ComplexF64, dims == 1:D ? (J, 2) : (2, J))
+        xb = Array(adjoint(pb) * arrayType(Complex{T}.(vb)))
+        fb = randn(ComplexF64, Nb)
+        yb = Array(pb * arrayType(Complex{T}.(fb)))
+        for l in 1:2
+          vl = dims == 1:D ? vb[:, l] : vb[l, :]
+          @test relerr(c64.(sl(xb, l)), adjoint(pcpu) * vl) < 1e-12
+          @test relerr(c64.(dims == 1:D ? yb[:, l] : yb[l, :]), pcpu * collect(sl(fb, l))) < 1e-12
+        end
+      end
     end
   end
 
